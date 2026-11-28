@@ -159,7 +159,9 @@ Singleton {
             const here = ytQueueView ? (ytPlaying ? [{ label: "↻ New Mix from this video", type: "yt:remix" }] : [])
                 : ytListView ? (ytPlaylist.length ? [{ label: "▶ Play My playlist", type: "yt:playall" }] : [])
                 : (!_query ? recent.slice(0, 5).map(q => ({ label: q, type: "recent:" + q })) : []);
-            return (ytResume && !ytPlaying ? [{ label: "⏵ Resume: " + ytResume.item.title, type: "yt:resume" }, sep(0)] : [])
+            const resLabel = ytResume && ytResume.item && ytResume.item.title ? ytResume.item.title : "";
+            const shortRes = resLabel.length > 32 ? resLabel.slice(0, 31) + "…" : resLabel;
+            return (ytResume && !ytPlaying ? [{ label: "⏵ Resume: " + shortRes, type: "yt:resume" }, sep(0)] : [])
                 .concat([{ label: "Search", type: "yt:search" },
                          { label: "My playlist" + (ytPlaylist.length ? " · " + ytPlaylist.length : ""), type: "yt:playlist" },
                          { label: "Up next" + (upNext ? " · " + upNext : ""), type: "yt:queue" }],
@@ -247,6 +249,8 @@ Singleton {
             entityKey = key;
             pages = 1;
             photos = [];
+            if (_query || _savedOnly)
+                searching = true;
         }
         if (_sort !== _shownSort || _cat + "|" + _since !== _shownRange || _savedOnly !== _shownSaved) {   // a different order / set starts again from the top
             _shownSort = _sort;
@@ -254,6 +258,8 @@ Singleton {
             _shownRange = _cat + "|" + _since;
             pages = 1;
             photos = [];
+            if (_query || _savedOnly)
+                searching = true;
         }
         _ytOptionsChanged();
         _autoPages = 0;
@@ -491,14 +497,16 @@ Singleton {
                 // show the picked match as the active chip (no new search: it's the default pick)
                 if (root.entity && root.candidates.length && !root.filters.includes("entity:" + root.entity.key))
                     root.filters = root.filters.filter(f => !f.startsWith("entity:")).concat(["entity:" + root.entity.key]);
-                root._topUp();
             }
         }
         onExited: {
-            if (root._stale())
+            if (root._stale()) {
                 Qt.callLater(root._run);
-            else
+            } else {
                 root.searching = false;
+                if (root.error === "" && root.shownQuery === root._query)
+                    root._topUp();
+            }
         }
     }
 
@@ -728,7 +736,7 @@ Singleton {
         fetcher.cached = cacheDir + "full/" + src.split("/").pop();
         fetcher.dest = dest;
         fetcher.screenName = screenName;
-        fetcher.command = ["sh", "-c", 'mkdir -p "$(dirname "$1")" && { [ -s "$1" ] || { curl -fsSL -A "$4" -o "$1.part" "$2" && mv "$1.part" "$1"; }; } && touch "$1" && ' + '{ [ -z "$3" ] || { mkdir -p "$(dirname "$3")" && cp "$1" "$3.part" && mv "$3.part" "$3"; }; }', "sh", fetcher.cached, src, dest, "ambxst-kpopping/1.0 (+https://github.com/POSiTiiiV/ambxst-mods)"];
+        fetcher.command = ["sh", "-c", 'mkdir -p "$(dirname "$1")" && { [ -s "$1" ] || { curl -fsSL --connect-timeout 15 --max-time 120 -A "$4" -o "$1.part" "$2" && mv "$1.part" "$1" || { rm -f "$1.part"; exit 1; }; }; } && touch "$1" && ' + '{ [ -z "$3" ] || { mkdir -p "$(dirname "$3")" && cp "$1" "$3.part" && mv "$3.part" "$3"; }; }', "sh", fetcher.cached, src, dest, "ambxst-kpopping/1.0 (+https://github.com/POSiTiiiV/ambxst-mods)"];
         fetcher.running = true;
     }
 
@@ -879,12 +887,12 @@ Singleton {
             const at = ytComing.findIndex(e => e.listIndex === p.listIndex);
             if (delta < 0 && at === 0) {   // the first autoplay video, moved up: into the queue
                 _ytSetQueue(ytQueue.concat([{ id: p.id, title: p.title, channel: p.channel, duration: p.duration, url: "https://www.youtube.com/watch?v=" + p.id }]));
-                _ytListCommand({ remove: p.listIndex });   // so it doesn't play twice
+                _ytListCommand({ remove: p.listIndex, id: p.id });   // so it doesn't play twice
                 return 0;
             }
             if (delta > 0 && at === ytComing.length - 1)
                 return 0;
-            _ytListCommand({ move: p.listIndex, delta: delta });
+            _ytListCommand({ move: p.listIndex, delta: delta, id: p.id });
             return delta;
         }
         const from = ytQueue.findIndex(e => e.id === p.id), to = from + delta;
@@ -921,7 +929,7 @@ Singleton {
             const list = ytQueue.slice();
             list.splice(to, 0, { id: p.id, title: p.title, channel: p.channel, duration: p.duration, url: "https://www.youtube.com/watch?v=" + p.id });
             _ytSetQueue(list);
-            _ytListCommand({ remove: p.listIndex });   // so it doesn't play twice
+            _ytListCommand({ remove: p.listIndex, id: p.id });   // so it doesn't play twice
             return to - from;
         }
         const target = Math.min(ytComing.length - 1, at + delta);
@@ -931,7 +939,7 @@ Singleton {
         const commands = [];
         for (let k = 0; k < Math.abs(steps); k++) {
             const next = ytComing[at + (k + 1) * dir];
-            commands.push({ move: li, delta: dir });
+            commands.push({ move: li, delta: dir, id: p.id });
             li = next ? next.listIndex : li;
         }
         _ytListCommand(commands);   // one write, so the swaps reach the feeder in order
@@ -942,10 +950,16 @@ Singleton {
         const p = bySrc[src];
         if (!p)
             return;
-        if (p.coming)
-            _ytListCommand({ remove: p.listIndex });
-        else
+        if (p.coming) {
+            ytComing = ytComing.filter(e => e.listIndex !== p.listIndex);
+            if (ytQueueView) {
+                _shownKey = "";
+                _run();
+            }
+            _ytListCommand({ remove: p.listIndex, id: p.id });
+        } else {
             _ytSetQueue(ytQueue.filter(e => e.id !== p.id));
+        }
     }
     // edits to the feeder's list (Autoplay's Mix / playlist), applied within half a second
     readonly property string _ytCommandsFile: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/ambxst-kpopping-commands.jsonl"
@@ -1003,12 +1017,22 @@ Singleton {
         }
     }
 
+    function _ytPerScreenTarget() {
+        const wm = GlobalStates.wallpaperManager;
+        const mon = AxctlService.focusedMonitor;
+        const per = wm && wm.perScreenWallpapers ? wm.perScreenWallpapers : {};
+        if (mon && mon.name && per[mon.name] !== undefined)
+            return mon.name;
+        return _ytLastScreen;
+    }
+
     // ▶ Play My playlist: just your playlist, in order (or shuffled)
     function ytPlayAll() {
         if (!ytPlaylist.length)
             return;
         const queue = ytPlaylist.map(e => ({ url: "https://www.youtube.com/watch?v=" + e.id, title: e.title, channel: e.channel }));
-        _ytLaunch(queue, _ytShuffle ? Math.floor(Math.random() * queue.length) : 0, false, _ytLastScreen, queue[0].title);
+        const startIdx = _ytShuffle ? Math.floor(Math.random() * queue.length) : 0;
+        _ytLaunch(queue, startIdx, false, _ytPerScreenTarget(), queue[startIdx].title, { videoId: ytPlaylist[startIdx].id });
     }
 
     function _ytShowList(entries) {
@@ -1041,10 +1065,15 @@ Singleton {
         const p = bySrc[src];
         if (!p)
             return;
-        let queue, start = 0, mix = false;
-        if (ytQueueView) {   // Up next: play this one now, the rest stays queued
+        let queue, start = 0, mix = false, extra = { videoId: p.id };
+        if (ytQueueView) {   // Up next: play this one now, keep remaining queued + coming list
             _ytSetQueue(ytQueue.filter(e => e.id !== p.id));
-            queue = [{ url: src, title: p.title, channel: p.channel }];
+            const rest = ytComing.map(e => ({ url: "https://www.youtube.com/watch?v=" + (e.id || ""), title: e.title, channel: e.channel }));
+            queue = [{ url: src, title: p.title, channel: p.channel }].concat(rest);
+            if (!rest.length)
+                mix = _ytAutoplay;
+            else
+                extra.topup = _ytAutoplay;
         } else if (_shownList) {
             queue = photos.map(x => ({ url: x.src, title: x.title, channel: x.channel }));
             start = Math.max(0, photos.findIndex(x => x.src === src));
@@ -1052,11 +1081,12 @@ Singleton {
             mix = _ytAutoplay;
             queue = [{ url: src, title: p.title, channel: p.channel, mix: "https://www.youtube.com/watch?v=" + p.id + "&list=RD" + p.id }];
         }
-        _ytLaunch(queue, start, mix, screenName, p.title);
+        _ytLaunch(queue, start, mix, screenName, p.title, extra);
     }
 
     property string _ytLastScreen: ""
     function _ytLaunch(queue, start, mix, screenName, title, extra) {
+        ytStopCleanup.stop();
         ytResume = null;
         _ytLastScreen = screenName || "";
         const fmt = _ytFormat(screenName);
@@ -1068,22 +1098,27 @@ Singleton {
                       "keep-open=yes", "keep-open-pause=no", "load-scripts=no",
                       "input-ipc-server=" + _ytSocket, "ytdl=no", "idle=yes",
                       "mute=" + (ytMuted ? "yes" : "no"), "volume=" + Math.round(Math.max(0, Math.min(1, ytVolume)) * 100)].join(" ");
+        const extraClean = Object.assign({}, extra || {});
+        const initVid = extraClean.videoId || "";
+        delete extraClean.videoId;
         const job = JSON.stringify(Object.assign({ fifo: _ytFifo, format: fmt, options: _ytOptionsFile, upnext: _ytUpnextFile,
                                                    state: _ytStateFile, coming: _ytComingFile, jump: _ytJumpFile, commands: _ytCommandsFile,
                                                    output: screenName || "", start: start, mix: mix, queue: queue,
-                                                   mpv_opts: opts, cache_gb: parseFloat(ytCache) || 2 }, extra || {}));
+                                                   mpv_opts: opts, cache_gb: parseFloat(ytCache) || 2 }, extraClean));
         _ytOutput = screenName || "ALL";
         _ytStopping = false;
         _ytStarting = true;   // the wallpaper-change watcher below must not stop the new video
-        _ytBase = "";
+        _ytBase = _ytWallSnapshot();
         ytTitle = title;
+        ytVideoId = initVid;
         ytLoading = true;
         // replace a running player; the feeder starts mpvpaper once the first video is ready.
         // setsid: both keep running across shell reloads
         ytLauncher.command = ["sh", "-c", _ytKill
+            + 'rm -f "$4" "$5"; printf "[]" > "$6"; '
             + 'mkdir -p "$(dirname "$1")"; printf "%s" "$2" > "$1"; '
             + 'setsid -f python3 "$3" yt-player "$1" >/dev/null 2>&1',
-            "sh", cacheDir + "yt-queue.json", job, bridge];
+            "sh", cacheDir + "yt-queue.json", job, bridge, _ytJumpFile, _ytCommandsFile, _ytComingFile];
         ytLauncher.running = true;
         Visibilities.setActiveModule("");
     }
@@ -1110,6 +1145,8 @@ Singleton {
     function ytStop() {
         _ytStopping = true;
         ytLoading = false;
+        if (!ytPlaying)
+            ytWatch.running = false;
         Quickshell.execDetached(["pkill", "-HUP", "-f", "^python3 .*kpopping_bridge.py yt-player"]);
         ytStopCleanup.restart();
     }
@@ -1129,8 +1166,10 @@ Singleton {
         const st = ytResume;
         if (!st || !st.queue)
             return;
-        _ytLaunch(st.queue, st.i || 0, false, st.output || "", st.item.title,
-                  { first_item: st.from_list ? null : st.item, from_list: !!st.from_list, seek: st.seek || 0, topup: !!st.topup });
+        const title = st.item && st.item.title ? st.item.title : "";
+        const vidMatch = st.item && st.item.url ? st.item.url.match(/(?:v=|youtu\.be\/|\/shorts\/)([\w-]{11})/) : null;
+        _ytLaunch(st.queue, st.i || 0, false, st.output || "", title,
+                  { first_item: st.from_list ? null : st.item, from_list: !!st.from_list, seek: st.seek || 0, topup: !!st.topup, videoId: vidMatch ? vidMatch[1] : "" });
     }
 
     FileView {
@@ -1142,6 +1181,10 @@ Singleton {
                 const d = JSON.parse(text());
                 if (d.hidden && !root.ytPlaying)
                     root.ytResume = d;
+                else if (!d.hidden) {
+                    root._ytOutput = d.output || "ALL";
+                    root._ytLastScreen = d.output || "";
+                }
             } catch (e) {}
         }
     }
@@ -1187,6 +1230,7 @@ Singleton {
         interval: 400
         onTriggered: {
             ytWatch.running = false;
+            ytWatch.command = ["python3", root.bridge, "mpv-watch"];
             ytWatch.running = true;
         }
     }
@@ -1203,11 +1247,9 @@ Singleton {
                     return;
                 }
                 if (!root.ytPlaying)
-                    root._ytBase = root._current(root._ytOutput === "ALL" ? "" : root._ytOutput);
+                    root._ytBase = root._ytWallSnapshot();
                 root.ytPlaying = true;
                 root._ytStarting = false;
-                if (d.prop !== "user-data/kpopping/loading")
-                    root.ytLoading = false;
                 if (d.prop === "media-title" && d.value)
                     root.ytTitle = d.value;
                 else if (d.prop === "pause")
@@ -1234,10 +1276,22 @@ Singleton {
     property bool _ytStarting: false
     property bool _ytStopping: false
     property string _ytBase: ""
+    function _ytWallSnapshot() {
+        const wm = GlobalStates.wallpaperManager;
+        if (!wm)
+            return "";
+        if (_ytOutput && _ytOutput !== "ALL")
+            return _current(_ytOutput);
+        const cur = wm.currentWallpaper || "";
+        const per = wm.perScreenWallpapers || {};
+        if (!cur && !Object.keys(per).length)
+            return "";
+        return JSON.stringify({ w: cur, p: per });
+    }
     function _ytWallChanged() {
-        if (!ytPlaying || _ytStopping)
+        if ((!ytPlaying && !ytLoading) || _ytStopping)
             return;
-        const now = _current(_ytOutput === "ALL" ? "" : _ytOutput);
+        const now = _ytWallSnapshot();
         if (_ytStarting || !_ytBase) {
             _ytBase = now;
             return;
@@ -1333,7 +1387,7 @@ Singleton {
     property var localThumbs: ({})   // path -> {w, h, thumb}
     property string localThumbsProgress: ""   // "1200/5857" while thumbnails are being made
     property var _ltPending: ({})
-    readonly property string _ltList: cacheDir + "local-thumbs.txt"
+    property string _ltStdinData: ""
     function _localThumbsRun() {
         const wm = GlobalStates.wallpaperManager;
         if (!wantLocalThumbs || !wm || !wm.wallpaperPaths.length)
@@ -1342,8 +1396,7 @@ Singleton {
             _ltAgain = true;
             return;
         }
-        localThumbsProc.command = ["sh", "-c", 'f="$1"; b="$2"; shift 2; mkdir -p "$(dirname "$f")"; printf "%s\\n" "$@" > "$f"; exec python3 "$b" local-thumbs "$f"',
-                                   "sh", _ltList, bridge].concat(wm.wallpaperPaths);
+        _ltStdinData = wm.wallpaperPaths.join("\n") + "\n__KP_END__\n";
         localThumbsProc.running = true;
     }
     property bool _ltAgain: false
@@ -1361,6 +1414,14 @@ Singleton {
     }
     Process {
         id: localThumbsProc
+        stdinEnabled: true
+        command: ["python3", root.bridge, "local-thumbs", "-"]
+        onRunningChanged: {
+            if (running && root._ltStdinData) {
+                write(root._ltStdinData);
+                root._ltStdinData = "";
+            }
+        }
         stdout: SplitParser {
             onRead: line => {
                 let d;
@@ -1369,7 +1430,10 @@ Singleton {
                 } catch (e) {
                     return;
                 }
-                if (d.path !== undefined) {
+                if (d.batch !== undefined) {
+                    for (const item of d.batch)
+                        root._ltPending[item.path] = { w: item.w, h: item.h, thumb: item.thumb };
+                } else if (d.path !== undefined) {
                     root._ltPending[d.path] = { w: d.w, h: d.h, thumb: d.thumb };
                 } else if (d.progress !== undefined) {
                     root.localThumbsProgress = d.progress < d.total ? d.progress + "/" + d.total : "";
@@ -1381,6 +1445,7 @@ Singleton {
             }
         }
         onExited: {
+            root.localThumbsProgress = "";
             root._ltFlush();
             if (root._ltAgain) {
                 root._ltAgain = false;
@@ -1400,14 +1465,40 @@ Singleton {
     // ── fit (mod settings, applied before every skwd-wall apply) ────────
     property string fitMode: "auto"        // auto | fill | fit | stretch | center | tile | skwd
     property string fitBackground: "blur"  // blur | color
+    property string _skwdFillMode: ""
+    property string _skwdBgMode: ""
+    property bool _skwdConfigOk: false
 
     // SkwdWall.applyCommand wraps its skwd-helm call with this. A fit picked for this wallpaper
     // (Super+Alt+F, the notch's fit button) wins over the setting, even over "Leave it to skwd-wall".
+    // Reuses cached skwdCfg values to skip spawning Python when the target mode/background already matches.
     function withFit(file, command, output) {
         const mode = fitOverrides[file] || fitMode;
         if (mode === "skwd")
             return command;
-        return ["sh", "-c", 'python3 "$1" fit "$2" "$3" "$4" "$5" >/dev/null 2>&1; shift 5; exec "$@"', "sh", bridge, file, mode, fitBackground, screenSize(output)].concat(command);
+        let targetMode = "";
+        if (mode !== "auto") {
+            targetMode = mode;
+        } else {
+            const lt = localThumbs[file];
+            const p = bySrc[file];
+            const sz = (lt && lt.w > 0 && lt.h > 0) ? [lt.w, lt.h]
+                : (p && p.width > 0 && p.height > 0) ? [p.width, p.height] : null;
+            if (sz) {
+                const parts = screenSize(output).split("x");
+                const sw = parseInt(parts[0]) || 1920, sh = parseInt(parts[1]) || 1080;
+                const r = (sz[0] / sz[1]) / (sw / sh);
+                targetMode = (1 - Math.min(r, 1 / r) <= 0.2) ? "fill" : "fit";
+            }
+        }
+        if (_skwdConfigOk && targetMode !== "" && _skwdFillMode === targetMode && _skwdBgMode === fitBackground)
+            return command;
+        if (targetMode !== "") {
+            _skwdFillMode = targetMode;
+            _skwdBgMode = fitBackground;
+        }
+        return ["sh", "-c", 'python3 "$1" fit "$2" "$3" "$4" "$5" >/dev/null 2>&1; shift 5; exec "$@"',
+                "sh", bridge, file, targetMode || mode, fitBackground, screenSize(output)].concat(command);
     }
 
     // "WxH" in real pixels of that monitor ("" = the first one: one image on every screen)
@@ -1434,9 +1525,22 @@ Singleton {
     }
     FileView {
         id: skwdCfg   // what skwd last applied: the fit on screen when this wallpaper has none of its own
-        path: Quickshell.env("HOME") + "/.config/skwd-wall-v2/config.json"
+        path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/skwd-wall-v2/config.json"
         blockLoading: true
+        watchChanges: true
         printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            try {
+                const cfg = JSON.parse(text());
+                const disp = cfg && cfg.display ? cfg.display : null;
+                if (disp && disp.fillMode && disp.backgroundMode) {
+                    root._skwdFillMode = disp.fillMode;
+                    root._skwdBgMode = disp.backgroundMode;
+                    root._skwdConfigOk = true;
+                }
+            } catch (e) {}
+        }
     }
     function _saveFits(next) {
         fitOverrides = next;
@@ -1506,6 +1610,7 @@ Singleton {
             for (const key in values)
                 _setting(key, values[key]);
         });
+        ytWatch.command = ["python3", root.bridge, "mpv-watch", "--no-wait"];
         ytWatch.running = true;   // pick up a YouTube wallpaper still playing from before a reload
         ltDebounce.restart();     // thumbnails for big cards / the collage, if those are on
     }
