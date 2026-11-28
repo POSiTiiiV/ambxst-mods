@@ -66,37 +66,155 @@ resizer hands back a full-size original; pruned after 30 days unused). The shell
 puts full-size previews in full/ (pruned after 7 days unless one is still your wallpaper).
 Stdlib only, public API, no cookies.
 """
-import errno
-import fcntl
-import hashlib
 import json
 import os
+import struct
+import sys
+from pathlib import Path
+
+MIN_RATIO = 1.2
+DEFAULT_SCREEN = (1920, 1080)
+MAX_CROP = 0.2      # auto fit: fill when that cuts off at most 20% of the image (3:2 on 16:9 = 11%, 4:3 = 25%)
+SKWD_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "skwd-wall-v2" / "config.json"
+
+
+def load(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def orientation(w, h):
+    return "landscape" if w / h >= MIN_RATIO else "portrait" if h / w >= MIN_RATIO else "square"
+
+
+def parse_screen(text):
+    w, _, h = (text or "").partition("x")
+    return (int(w), int(h)) if w.isdigit() and h.isdigit() and int(w) and int(h) else DEFAULT_SCREEN
+
+
+def auto_fit(w, h, screen):
+    """Auto's choice: fill unless that cuts off more than MAX_CROP of the image, else show it whole."""
+    if not w or not h:
+        return "fill"
+    r = (w / h) / (screen[0] / screen[1])
+    return "fill" if 1 - min(r, 1 / r) <= MAX_CROP else "fit"
+
+
+def _exif_transposed(app1):
+    """True when a JPEG APP1 EXIF orientation tag (5..8) swaps width and height."""
+    if len(app1) < 14 or app1[:6] != b"Exif\x00\x00":
+        return False
+    tiff = app1[6:]
+    end = "<" if tiff[:2] == b"II" else ">" if tiff[:2] == b"MM" else ""
+    if not end or struct.unpack(end + "H", tiff[2:4])[0] != 42:
+        return False
+    ifd = struct.unpack(end + "I", tiff[4:8])[0]
+    if ifd + 2 > len(tiff):
+        return False
+    count = struct.unpack(end + "H", tiff[ifd:ifd + 2])[0]
+    for i in range(count):
+        off = ifd + 2 + i * 12
+        if off + 12 > len(tiff):
+            break
+        tag, typ, cnt = struct.unpack(end + "HHI", tiff[off:off + 8])
+        if tag == 0x0112 and typ == 3 and cnt >= 1:
+            return struct.unpack(end + "H", tiff[off + 8:off + 10])[0] in (5, 6, 7, 8)
+    return False
+
+
+def image_size(path):
+    """(width, height) from the file header for PNG, GIF, WebP and JPEG (EXIF-aware); None otherwise."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+            if head.startswith(b"\x89PNG\r\n\x1a\n"):
+                return struct.unpack(">II", head[16:24])
+            if head[:6] in (b"GIF87a", b"GIF89a"):
+                return struct.unpack("<HH", head[6:10])
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                kind = head[12:16]
+                if kind == b"VP8X":
+                    return int.from_bytes(head[24:27], "little") + 1, int.from_bytes(head[27:30], "little") + 1
+                if kind == b"VP8L":
+                    bits = int.from_bytes(head[21:25], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if kind == b"VP8 ":
+                    w, h = struct.unpack("<HH", head[26:30])
+                    return w & 0x3FFF, h & 0x3FFF
+            if head[:2] == b"\xff\xd8":
+                f.seek(2)
+                swapped = False
+                while True:
+                    byte = f.read(1)
+                    while byte and byte != b"\xff":
+                        byte = f.read(1)
+                    while byte == b"\xff":
+                        byte = f.read(1)
+                    if not byte:
+                        return None
+                    marker = byte[0]
+                    if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                        continue  # markers without a length
+                    if marker in (0xD9, 0xDA):  # EOI or SOS (entropy stream follows)
+                        return None
+                    length = struct.unpack(">H", f.read(2))[0]
+                    if length < 2:
+                        return None
+                    if marker == 0xE1:
+                        swapped = _exif_transposed(f.read(length - 2)) or swapped
+                        continue
+                    if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # start of frame
+                        h, w = struct.unpack(">xHH", f.read(5))
+                        return (h, w) if swapped else (w, h)
+                    f.seek(length - 2, 1)
+    except (OSError, struct.error):
+        return None
+    return None
+
+
+def fit(image, mode, background, screen=""):
+    if mode == "auto":
+        size = image_size(image)
+        mode = auto_fit(*(size or (0, 0)), parse_screen(screen))
+    cfg = load(SKWD_CONFIG, None)
+    if cfg is None:
+        return 0  # skwd-wall not set up yet (or a config it can't read either): leave it alone
+    display = cfg.setdefault("display", {})
+    if display.get("fillMode") == mode and display.get("backgroundMode") == background:
+        return 0
+    display["fillMode"], display["backgroundMode"] = mode, background
+    tmp = SKWD_CONFIG.with_name(SKWD_CONFIG.name + ".kpopping.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    tmp.replace(SKWD_CONFIG)
+    return 0
+
+
+if __name__ == "__main__" and len(sys.argv) in (5, 6) and sys.argv[1] == "fit":
+    sys.exit(fit(*sys.argv[2:]))
+
+import hashlib
 import random
 import re
 import signal
 import socket
-import struct
 import subprocess
-import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 API = "https://kpopping.com/api"
 UA = "ambxst-kpopping/1.0 (+https://github.com/POSiTiiiV/ambxst-mods)"
-MIN_RATIO = 1.2
 PAGE = 30
 RES_BUCKETS = [("sd", 0), ("hd", 1280), ("fhd", 1920), ("2k", 2560), ("4k", 3840), ("8k", 7680)]
-DEFAULT_SCREEN = (1920, 1080)
-MAX_CROP = 0.2      # auto fit: fill when that cuts off at most 20% of the image (3:2 on 16:9 = 11%, 4:3 = 25%)
 MAX_UPSCALE = 1.1   # "Fills my screen": the image may be stretched at most 10% to cover the screen
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ambxst" / "kpopping"
 TTL = 6 * 3600
 WALL_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".gif"}  # what Ambxst's scan picks up
-SKWD_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "skwd-wall-v2" / "config.json"
 
 
 def fetch(endpoint, **params):
@@ -108,13 +226,6 @@ def fetch(endpoint, **params):
 
 def get(path, **params):
     return json.loads(fetch(f"{API}/{path}", **params))
-
-
-def load(path, default):
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
-        return default
 
 
 def save(path, obj):
@@ -230,25 +341,8 @@ def save_path(post, entity, src, group_of=lambda idol_id, name: ""):
 
 # ── photos ───────────────────────────────────────────────────────────────
 
-def orientation(w, h):
-    return "landscape" if w / h >= MIN_RATIO else "portrait" if h / w >= MIN_RATIO else "square"
-
-
 def resolution(w, h):
     return [name for name, edge in RES_BUCKETS if max(w, h) >= edge][-1]
-
-
-def parse_screen(text):
-    w, _, h = (text or "").partition("x")
-    return (int(w), int(h)) if w.isdigit() and h.isdigit() and int(w) and int(h) else DEFAULT_SCREEN
-
-
-def auto_fit(w, h, screen):
-    """Auto's choice: fill unless that cuts off more than MAX_CROP of the image, else show it whole."""
-    if not w or not h:
-        return "fill"
-    r = (w / h) / (screen[0] / screen[1])
-    return "fill" if 1 - min(r, 1 / r) <= MAX_CROP else "fit"
 
 
 def fills_screen(w, h, screen):
@@ -391,7 +485,8 @@ def search(query, pages, entity_key, tagged, sort="hot", category="", since=""):
                                    "likes": post.get("likes") or 0, "post": post.get("slug") or "",
                                    "count": post.get("albumCount") or len(images),
                                    "save": save_path(post, entity, src, idol_group)})
-    save(albums_file, albums)
+    if todo:
+        save(albums_file, albums)
 
     label = lambda c: c["name"] + (" · " + c["group"] if c.get("group") else "")
     return {"status": "ok", "photos": photos, "more": more,
@@ -488,7 +583,7 @@ def saved_search(query, kp_dir, entity_key="", sort="hot", since=""):
 
 
 def thumb_file(src):
-    return CACHE / "thumbs" / src.rsplit("/", 1)[-1]
+    return CACHE / "thumbs" / src.rsplit("/", 1)[-1].split("?", 1)[0]
 
 
 THUMB_MAX = 200_000  # resized thumbnails are ~15 KB
@@ -518,71 +613,16 @@ def fetch_thumb(src):
         return src, src  # resizer failed: let the shell load the full image instead
 
 
-# ── fit ──────────────────────────────────────────────────────────────────
-
-def image_size(path):
-    """(width, height) from the file header for PNG, GIF, WebP and JPEG; None otherwise (videos, ...)."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(32)
-            if head.startswith(b"\x89PNG\r\n\x1a\n"):
-                return struct.unpack(">II", head[16:24])
-            if head[:6] in (b"GIF87a", b"GIF89a"):
-                return struct.unpack("<HH", head[6:10])
-            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-                kind = head[12:16]
-                if kind == b"VP8X":
-                    return int.from_bytes(head[24:27], "little") + 1, int.from_bytes(head[27:30], "little") + 1
-                if kind == b"VP8L":
-                    bits = int.from_bytes(head[21:25], "little")
-                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
-                if kind == b"VP8 ":
-                    w, h = struct.unpack("<HH", head[26:30])
-                    return w & 0x3FFF, h & 0x3FFF
-            if head[:2] == b"\xff\xd8":
-                f.seek(2)
-                while True:
-                    byte = f.read(1)
-                    while byte and byte != b"\xff":
-                        byte = f.read(1)
-                    while byte == b"\xff":
-                        byte = f.read(1)
-                    if not byte:
-                        return None
-                    marker = byte[0]
-                    if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                        continue  # markers without a length
-                    length = struct.unpack(">H", f.read(2))[0]
-                    if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):  # start of frame
-                        h, w = struct.unpack(">xHH", f.read(5))
-                        return w, h
-                    f.seek(length - 2, 1)
-    except (OSError, struct.error):
-        return None
-    return None
-
-
-def fit(image, mode, background, screen=""):
-    if mode == "auto":
-        size = image_size(image)
-        mode = auto_fit(*(size or (0, 0)), parse_screen(screen))
-    cfg = load(SKWD_CONFIG, None)
-    if cfg is None:
-        return 0  # skwd-wall not set up yet (or a config it can't read either): leave it alone
-    display = cfg.setdefault("display", {})
-    if display.get("fillMode") == mode and display.get("backgroundMode") == background:
-        return 0
-    display["fillMode"], display["backgroundMode"] = mode, background
-    tmp = SKWD_CONFIG.with_name(SKWD_CONFIG.name + ".kpopping.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
-    tmp.replace(SKWD_CONFIG)
-    return 0
-
-
 # ── youtube ──────────────────────────────────────────────────────────────
 
 MPV_SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "ambxst-kpopping-mpv.sock"
+YT_PID = MPV_SOCKET.with_name("ambxst-kpopping-yt.pid")
 YT_LINK = re.compile(r"^https?://((www|m|music)\.)?(youtube\.com|youtu\.be)/\S+$")
+
+
+def _vid(url):
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/)([\w-]{11})", url or "")
+    return m.group(1) if m else None
 
 
 def yt(query, pages):
@@ -617,15 +657,25 @@ def mpv(command):
         return s.makefile().readline().strip()
 
 
-def mpv_watch():
+def mpv_watch(wait=True):
     """Follows the player until it quits: one JSON line per change of the watched properties."""
-    for _ in range(720):  # the player starts once its first video is downloaded: wait up to 3 min
+    attempts = 720 if wait else 1
+    for attempt in range(attempts):  # the player starts once its first video is downloaded: wait up to 3 min
         try:
             s = socket.socket(socket.AF_UNIX)
             s.connect(str(MPV_SOCKET))
             break
         except OSError:
             s.close()
+            if not wait:
+                return 1
+            if attempt >= 8:  # after initial startup grace, bail early if yt-player died
+                try:
+                    pid = int(YT_PID.read_text().strip())
+                    os.kill(pid, 0)
+                except (OSError, ValueError):
+                    if not YT_PID.exists() or attempt >= 20:
+                        return 1
             time.sleep(0.25)
     else:
         return 1
@@ -697,7 +747,7 @@ def _mpris(state):
         except (OSError, ValueError, TypeError):
             pass
         item = state.get("item") or {}
-        vid = item.get("url", "").rsplit("v=", 1)[-1][:11]
+        vid = _vid(item.get("url", "")) or ""
         meta = {"mpris:trackid": GLib.Variant("o", "/org/ambxst/kpopping/track/" + (re.sub(r"\W", "_", vid) or "none")),
                 "xesam:title": GLib.Variant("s", item.get("title", "")),
                 "xesam:artist": GLib.Variant("as", [item.get("channel") or "YouTube"])}
@@ -730,8 +780,11 @@ def _mpris(state):
                 os.kill(os.getpid(), signal.SIGUSR2)
             elif method == "Seek":
                 mpv(["seek", params.unpack()[0] / 1e6, "relative+exact"])
+                pos = int((json.loads(mpv(["get_property", "time-pos"])).get("data") or 0) * 1e6)
+                conn.emit_signal(None, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seeked", GLib.Variant("(x)", (pos,)))
             elif method == "SetPosition":
                 mpv(["seek", params.unpack()[1] / 1e6, "absolute+exact"])
+                conn.emit_signal(None, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Seeked", GLib.Variant("(x)", (params.unpack()[1],)))
             elif method in ("Stop", "Quit"):
                 os.kill(os.getpid(), signal.SIGHUP)  # hide, remembering where it was
         except OSError:
@@ -781,8 +834,9 @@ def yt_player(queue_file):
     fkey = hashlib.sha1(fmt.encode()).hexdigest()[:8]
     cap = int(float(cfg.get("cache_gb") or 2) * 1024 ** 3)
     YT_CACHE.mkdir(parents=True, exist_ok=True)
+    YT_PID.write_text(str(os.getpid()))
 
-    import threading
+    q_lock = threading.RLock()
     topup = bool(cfg.get("mix") or cfg.get("topup"))  # an Autoplay list: keeps growing, like YouTube
     played = set()  # video ids played this session (top-ups skip them)
     mixing = {"busy": False, "seeds": set(), "gen": 0}  # gen: a remix makes older Mix fetches stale
@@ -794,14 +848,16 @@ def yt_player(queue_file):
         try:
             out = subprocess.run(["yt-dlp", "--flat-playlist", "-J", "--playlist-end", "50", "--no-warnings", "--", mix_url],
                                  capture_output=True, text=True, timeout=90)
-            known = {re.search(r"v=([\w-]{11})", q["url"]).group(1) for q in queue if re.search(r"v=([\w-]{11})", q["url"])} | played
-            for e in (json.loads(out.stdout).get("entries") or []):
-                if gen != mixing["gen"]:
-                    break  # the list was remixed meanwhile
-                if e.get("id") and len(e["id"]) == 11 and e["id"] not in known:
-                    known.add(e["id"])
-                    queue.append({"url": f"https://www.youtube.com/watch?v={e['id']}", "title": e.get("title") or e["id"],
-                                  "channel": e.get("channel") or e.get("uploader") or ""})
+            entries = json.loads(out.stdout).get("entries") or []
+            with q_lock:
+                known = {v for q in queue for v in (_vid(q.get("url")),) if v} | played
+                for e in entries:
+                    if gen != mixing["gen"]:
+                        break  # the list was remixed meanwhile
+                    if e.get("id") and len(e["id"]) == 11 and e["id"] not in known:
+                        known.add(e["id"])
+                        queue.append({"url": f"https://www.youtube.com/watch?v={e['id']}", "title": e.get("title") or e["id"],
+                                      "channel": e.get("channel") or e.get("uploader") or ""})
         except Exception:
             pass  # the list plays on (and loops) as it is
         finally:
@@ -816,12 +872,11 @@ def yt_player(queue_file):
         threading.Thread(target=expand_mix, args=(f"https://www.youtube.com/watch?v={vid}&list=RD{vid}",), daemon=True).start()
 
     if cfg.get("mix") and queue:
-        m = re.search(r"v=([\w-]{11})", queue[0]["url"])
-        start_mix(m.group(1) if m else None)
+        start_mix(_vid(queue[0]["url"]))
 
     def key(it):
-        m = re.search(r"v=([\w-]{11})", it.get("url", ""))
-        return (m.group(1) if m else hashlib.sha1(it["url"].encode()).hexdigest()[:11]) + "." + fkey
+        v = _vid(it.get("url", ""))
+        return (v if v else hashlib.sha1(it["url"].encode()).hexdigest()[:11]) + "." + fkey
 
     def cached(it):
         """The finished file (<id>.<fkey>.<ext>; partial ones have more dots or .part)."""
@@ -875,29 +930,52 @@ def yt_player(queue_file):
     def save_state(seek=0.0, hidden=False):
         if state_file and state.get("cur"):
             item_, from_list_, i_ = state["cur"]
-            save(state_file, {"queue": queue, "i": i_, "from_list": from_list_, "item": item_, "output": cfg.get("output", ""), "topup": topup,
+            got = q_lock.acquire(timeout=0.2)
+            try:
+                q_snap = list(queue)
+            finally:
+                if got:
+                    q_lock.release()
+            save(state_file, {"queue": q_snap, "i": i_, "from_list": from_list_, "item": item_, "output": cfg.get("output", ""), "topup": topup,
                               "seek": max(0, int(seek)), "hidden": hidden, "time": time.time()})
 
-    def hide(*_):
-        """Stop, remembering the video, its position and the list (Ambxst offers to resume)."""
-        pos = 0.0
+    def _cleanup():
+        YT_PID.unlink(missing_ok=True)
         try:
-            pos = json.loads(mpv(["get_property", "time-pos"])).get("data") or 0.0
-        except (OSError, ValueError):
+            write_coming([])
+        except OSError:
             pass
-        save_state(pos - 2, hidden=True)  # a little before, for context
-        write_coming([])  # nothing plays now (⏵ Resume brings the list back)
         try:
             mpv(["quit"])
         except OSError:
             pass
-        for k in list(downloads):
+        for proc in list(downloads.values()):
             try:
-                os.killpg(downloads[k].pid, signal.SIGKILL)
+                os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-        os._exit(0)
+
+    def hide(*_):
+        """Stop, remembering the video, its position and the list (Ambxst offers to resume)."""
+        try:
+            pos = 0.0
+            try:
+                pos = json.loads(mpv(["get_property", "time-pos"])).get("data") or 0.0
+            except (OSError, ValueError):
+                pass
+            save_state(pos - 2, hidden=True)  # a little before, for context
+            _cleanup()
+        finally:
+            os._exit(0)
+
+    def terminate(*_):
+        try:
+            _cleanup()
+        finally:
+            os._exit(0)
+
     signal.signal(signal.SIGHUP, hide)
+    signal.signal(signal.SIGTERM, terminate)
     _mpris(state)
 
     def call(command, tries=8):
@@ -972,51 +1050,67 @@ def yt_player(queue_file):
             return i
         shuffle = options().get("shuffle")
         playing = i if state["cur"] and state["cur"][1] else None  # list index on screen now
-        for line in lines:
-            try:
-                c = json.loads(line)
-            except ValueError:
-                continue
-            if c.get("remix") and state["cur"]:
-                # the video on screen becomes the whole list, YouTube's Mix for it follows (Autoplay)
-                cur = state["cur"][0]
-                vid = key(cur).split(".")[0]
-                queue[:] = [cur]
-                i = playing = 0
-                state["cur"] = (cur, True, 0)
-                topup = True
-                mixing["gen"] += 1
-                mixing["busy"] = False
-                mixing["seeds"].discard(vid)
-                start_mix(vid)
-                continue
-            n = c.get("move", c.get("remove"))
-            if not isinstance(n, int) or not 0 <= n < len(queue) or n == playing:
-                continue
-            if "move" in c:
-                if shuffle:
-                    continue  # no fixed order to edit
-                m = (n + (1 if c.get("delta", 0) > 0 else -1)) % len(queue)
-                if m != playing:
-                    queue[n], queue[m] = queue[m], queue[n]
+        with q_lock:
+            for line in lines:
+                try:
+                    c = json.loads(line)
+                except ValueError:
+                    continue
+                if c.get("remix") and state["cur"]:
+                    # the video on screen becomes the whole list, YouTube's Mix for it follows (Autoplay)
+                    cur = state["cur"][0]
+                    vid = key(cur).split(".")[0]
+                    queue[:] = [cur]
+                    i = playing = 0
+                    state["cur"] = (cur, True, 0)
+                    topup = True
+                    mixing["gen"] += 1
+                    mixing["busy"] = False
+                    mixing["seeds"].discard(vid)
+                    start_mix(vid)
+                    continue
+                n = c.get("move", c.get("remove"))
+                if not isinstance(n, int):
+                    continue
+                cid = c.get("id")
+                if cid and not (0 <= n < len(queue) and _vid(queue[n].get("url")) == cid):
+                    match = next((idx for idx, q in enumerate(queue) if idx != playing and _vid(q.get("url")) == cid), None)
+                    if match is None:
+                        continue
+                    n = match
+                if not 0 <= n < len(queue) or n == playing:
+                    continue
+                if "move" in c:
+                    if shuffle:
+                        continue  # no fixed order to edit
+                    m = (n + (1 if c.get("delta", 0) > 0 else -1)) % len(queue)
+                    if m != playing:
+                        queue[n], queue[m] = queue[m], queue[n]
+                else:
+                    del queue[n]
+                    if not queue:
+                        break
+                    if n < i:
+                        i -= 1
+                        if playing is not None:
+                            playing -= 1
+                    nxt = state["next_i"]
+                    if nxt is not None and n < nxt:
+                        state["next_i"] = nxt - 1
+                    elif nxt is not None and n == nxt:
+                        state["next_i"] = None
+                    i %= len(queue)
+            if queue:
+                if playing is not None:
+                    nxt = state["next_i"]
+                    state["next_i"] = plan_next(i) if not shuffle or nxt is None or nxt >= len(queue) or nxt == i else nxt
+                else:
+                    state["next_i"] = i  # an Up next video plays; the list resumes here
+                state["cur"] = (state["cur"][0], state["cur"][1], i) if state["cur"] else None
             else:
-                del queue[n]
-                if not queue:
-                    break
-                if n < i:
-                    i -= 1
-                    if playing is not None:
-                        playing -= 1
-                i %= len(queue)
-        if queue:
-            if playing is not None:
-                nxt = state["next_i"]
-                state["next_i"] = plan_next(i) if not shuffle or nxt is None or nxt >= len(queue) or nxt == i else nxt
-            else:
-                state["next_i"] = i  # an Up next video plays; the list resumes here
-            state["cur"] = (state["cur"][0], state["cur"][1], i) if state["cur"] else None
-        state["qlen"] = len(queue)
-        write_coming(coming())
+                state["next_i"] = None
+            state["qlen"] = len(queue)
+            write_coming(coming())
         return i
 
     def ahead(i):
@@ -1030,15 +1124,16 @@ def yt_player(queue_file):
         i = process_commands(i)
         if topup and queue and ahead(i) < 5:  # nearly through the Mix: fetch more for what's playing now
             start_mix(key(item).split(".")[0])
-        write_coming(coming())
-        if len(queue) != state["qlen"]:  # the Mix arrived: plan the list's next video again
-            state["qlen"] = len(queue)
-            if state["cur"] and state["cur"][1]:
-                state["next_i"] = plan_next(i)
-            try:
-                mpv(["set_property", "user-data/kpopping/count", len(queue) + len(load(Path(upnext), []) if upnext else [])])
-            except OSError:
-                pass
+        with q_lock:
+            write_coming(coming())
+            if len(queue) != state["qlen"]:  # the Mix arrived: plan the list's next video again
+                state["qlen"] = len(queue)
+                if state["cur"] and state["cur"][1]:
+                    state["next_i"] = plan_next(i)
+                try:
+                    mpv(["set_property", "user-data/kpopping/count", len(queue) + len(load(Path(upnext), []) if upnext else [])])
+                except OSError:
+                    pass
         if not downloads:  # one at a time, so the current video never competes for long
             for it in upcoming(i, item):
                 if not cached(it) and time.time() - failed.get(key(it), 0) >= 60:
@@ -1159,6 +1254,7 @@ def yt_player(queue_file):
                 item, from_list = (queue[i] if queue else None), True
         return 0
     finally:
+        YT_PID.unlink(missing_ok=True)
         write_coming([])
         for proc in downloads.values():
             try:
@@ -1214,11 +1310,20 @@ def _make_local_thumb(path, out):
 
 
 def local_thumbs(list_file):
-    paths = [l for l in Path(list_file).read_text().splitlines() if l.strip()]
+    if list_file == "-":
+        paths = []
+        for line in sys.stdin:
+            s = line.strip()
+            if s == "__KP_END__":
+                break
+            if s:
+                paths.append(s)
+    else:
+        paths = [l for l in Path(list_file).read_text().splitlines() if l.strip()]
     LOCAL_THUMBS.mkdir(parents=True, exist_ok=True)
     index_file = LOCAL_THUMBS / "index.json"
     index = load(index_file, {})  # key -> [w, h]
-    todo, keep = [], set()
+    todo, keep, batch = [], set(), []
     for path in paths:
         try:
             st = os.stat(path)
@@ -1229,9 +1334,14 @@ def local_thumbs(list_file):
         thumb = LOCAL_THUMBS / (key + ".jpg")
         if thumb.exists() and key in index:
             w, h = index[key]
-            emit({"path": path, "w": w, "h": h, "thumb": thumb.as_uri()})
+            batch.append({"path": path, "w": w, "h": h, "thumb": thumb.as_uri()})
+            if len(batch) >= 500:
+                emit({"batch": batch})
+                batch = []
         else:
             todo.append((path, key, thumb))
+    if batch:
+        emit({"batch": batch})
 
     def work(job):
         path, key, thumb = job
@@ -1240,20 +1350,23 @@ def local_thumbs(list_file):
         return path, key, thumb, ok, size
 
     done = 0
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-        for path, key, thumb, ok, size in pool.map(work, todo):
-            done += 1
-            if ok and size and all(size):
-                index[key] = list(size)
-                emit({"path": path, "w": size[0], "h": size[1], "thumb": thumb.as_uri()})
-            if done % 25 == 0 or done == len(todo):
-                emit({"progress": done, "total": len(todo)})
-                save(index_file, index)
+    if todo:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            for path, key, thumb, ok, size in pool.map(work, todo):
+                done += 1
+                if ok and size and all(size):
+                    index[key] = list(size)
+                    emit({"path": path, "w": size[0], "h": size[1], "thumb": thumb.as_uri()})
+                if done % 25 == 0 or done == len(todo):
+                    emit({"progress": done, "total": len(todo)})
+                    save(index_file, index)
     # drop thumbnails of wallpapers that were deleted, moved or changed
     for f in LOCAL_THUMBS.glob("*.jpg"):
         if f.stem not in keep:
             f.unlink(missing_ok=True)
-    save(index_file, {k: v for k, v in index.items() if k in keep})
+    pruned = {k: v for k, v in index.items() if k in keep}
+    if todo or len(pruned) != len(index):
+        save(index_file, pruned)
     emit({"done": True})
     return 0
 
@@ -1264,7 +1377,7 @@ def main(argv):
     if len(argv) in (4, 5) and argv[0] == "fit":
         return fit(*argv[1:])
     if argv[:1] == ["mpv-watch"]:
-        return mpv_watch()
+        return mpv_watch(wait="--no-wait" not in argv[1:])
     if len(argv) == 2 and argv[0] == "yt-player":
         return yt_player(argv[1])
     if len(argv) == 2 and argv[0] == "local-thumbs":
@@ -1333,7 +1446,7 @@ def main(argv):
     return 0
 
 
-if __name__ == "__main__":
+def _self_test():
     karina = {"type": "idol", "id": "k", "name": "Karina", "groupName": "aespa"}
     ryujin = {"type": "idol", "id": "r", "name": "Ryujin", "groupName": "ITZY"}
     itzy = {"type": "group", "id": "g", "name": "ITZY"}
@@ -1363,4 +1476,12 @@ if __name__ == "__main__":
     assert saved_matches("ITZY/mix/ITZY_2026-09-17_8g362k-6.jpg", {"type": "group", "name": "ITZY"})
     assert SAVED_NAME.search("Ryujin_2025-07-12_RYUJIN-AT-SOUNDWAVE-documents-1.jpeg").groups() == ("2025-07-12", "RYUJIN-AT-SOUNDWAVE-documents-1")
     assert [resolution(*s) for s in ((1024, 682), (1080, 1920), (2592, 1944), (4096, 3072), (8000, 6000))] == ["sd", "fhd", "2k", "4k", "8k"]
+    assert _vid("https://youtu.be/abcdefghijk?t=10") == "abcdefghijk"
+    assert _vid("https://www.youtube.com/shorts/abcdefghijk") == "abcdefghijk"
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--self-test":
+        sys.exit(_self_test())
     sys.exit(main(sys.argv[1:]))
