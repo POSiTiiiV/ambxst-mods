@@ -1,8 +1,8 @@
 diff --git a/modules/services/SkwdWall.qml b/modules/services/SkwdWall.qml
-index 1306fd6..e22a947 100644
+index 2af5535..39c0249 100644
 --- a/modules/services/SkwdWall.qml
 +++ b/modules/services/SkwdWall.qml
-@@ -196,8 +196,14 @@ Singleton {
+@@ -190,8 +190,14 @@ Singleton {
      }
      onShownChanged: syncDebounce.restart()
  
@@ -18,6 +18,30 @@ index 1306fd6..e22a947 100644
          const src = tintSources[file];
          if (!src)
              return output ? [root.helm, "apply", file, "-o", output] : [root.helm, "apply", file];
+diff --git a/modules/widgets/dashboard/DashboardView.qml b/modules/widgets/dashboard/DashboardView.qml
+index 9ec7030..78cab2f 100644
+--- a/modules/widgets/dashboard/DashboardView.qml
++++ b/modules/widgets/dashboard/DashboardView.qml
+@@ -32,4 +32,19 @@ Item {
+             });
+         }
+     }
++
++    // positive.ambxst-kpopping: enlarge the Wallpapers notch panel across Local, kpopping, and YouTube modes
++    // without touching line 8 (left intact for mods that widen the base DashboardView).
++    Binding {
++        target: root
++        property: "implicitWidth"
++        when: dashboardItem.state.currentTab === 1 && KpoppingService.panelWidth(root.screenName) > 0
++        value: KpoppingService.panelWidth(root.screenName)
++    }
++    Binding {
++        target: root
++        property: "implicitHeight"
++        when: dashboardItem.state.currentTab === 1 && KpoppingService.panelHeight(root.screenName) > 0
++        value: KpoppingService.panelHeight(root.screenName)
++    }
+ }
 diff --git a/modules/widgets/dashboard/wallpapers/FilterBar.qml b/modules/widgets/dashboard/wallpapers/FilterBar.qml
 index b60e100..95aa72f 100644
 --- a/modules/widgets/dashboard/wallpapers/FilterBar.qml
@@ -218,7 +242,6 @@ index b60e100..95aa72f 100644
              }
          }
 diff --git a/modules/widgets/dashboard/wallpapers/WallpapersTab.qml b/modules/widgets/dashboard/wallpapers/WallpapersTab.qml
-index f914730..4f48848 100644
 --- a/modules/widgets/dashboard/wallpapers/WallpapersTab.qml
 +++ b/modules/widgets/dashboard/wallpapers/WallpapersTab.qml
 @@ -1,6 +1,7 @@
@@ -229,7 +252,7 @@ index f914730..4f48848 100644
  import Quickshell.Widgets
  import qs.modules.theme
  import qs.modules.components
-@@ -14,7 +15,7 @@ FocusScope {
+@@ -14,7 +15,7 @@
      focus: true
  
      // Propiedades personalizadas para la funcionalidad del componente.
@@ -238,7 +261,18 @@ index f914730..4f48848 100644
      property int selectedIndex: GlobalStates.wallpaperSelectedIndex
  
      // Función para actualizar el índice seleccionado de forma centralizada
-@@ -61,7 +62,8 @@ FocusScope {
+@@ -47,6 +48,10 @@
+         function onDashboardOpenChanged() {
+             if (!GlobalStates.dashboardOpen) {
+                 wallpapersTabRoot.showSettings = false;
++            } else if (wallpapersTabRoot.visible) {
++                Qt.callLater(wallpapersTabRoot._kpSyncWidth);
++                if (KpoppingService.masonry)
++                    Qt.callLater(kpMasonryView.kpSyncSlots);
+             }
+         }
+         function onWallpapersTabShowSettingsChanged() {
+@@ -61,7 +66,8 @@
              GlobalStates.wallpapersTabShowSettings = showSettings;
          }
          if (showSettings) {
@@ -248,16 +282,23 @@ index f914730..4f48848 100644
          } else {
              wallpapersTabRoot.forceActiveFocus();
              wallpapersTabRoot.focusSearch();
-@@ -89,9 +91,327 @@ FocusScope {
+@@ -89,8 +95,333 @@
      property var activeFilters: []  // Lista de tipos de archivo seleccionados para filtrar
  
      // Configuración interna del grid
 -    readonly property int gridColumns: 7
 +    readonly property int gridColumns: KpoppingService.gridColumns // positive.ambxst-kpopping: card size setting (7 = Ambxst's)
 +
++    // positive.ambxst-kpopping: cache layout width only while visible and open so StackView pop/push transitions never rebuild masonry at transient widths
++    property real kpStableWidth: 0
++    function _kpSyncWidth() {
++        if (wallpapersTabRoot.visible && GlobalStates.dashboardOpen && wallpaperGridContainer.width > 0 && Math.abs(kpStableWidth - wallpaperGridContainer.width) >= 2)
++            kpStableWidth = wallpaperGridContainer.width;
++    }
++
 +    // positive.ambxst-kpopping: collage ("Fit to content"): equal-height rows, each card as wide as its
 +    // picture's shape needs, rows stretched to the full width (the last one isn't). {rows, rowOf}
-+    readonly property var kpRows: KpoppingService.collage ? kpBuildRows(filteredWallpapers, wallpaperGridContainer.width, KpoppingService.localThumbs, KpoppingService.photos) : ({ rows: [], rowOf: [] })
++    readonly property var kpRows: KpoppingService.collage ? kpBuildRows(filteredWallpapers, kpStableWidth, KpoppingService.localThumbs, KpoppingService.photos) : ({ rows: [], rowOf: [] })
 +    function kpBuildRows(list, width, _thumbs, _photos) {
 +        const gap = wallpaperMargin * 2, target = width / gridColumns * 1.15;
 +        const rows = [], rowOf = [];
@@ -284,7 +325,7 @@ index f914730..4f48848 100644
 +    }
 +    // positive.ambxst-kpopping: masonry (Pinterest): fixed-width columns, each card as tall as its
 +    // picture's shape needs, every card into the currently shortest column. {items[{x,y,w,h,col,row}], height, cols}
-+    readonly property var kpMasonryLayout: KpoppingService.masonry ? kpBuildMasonry(filteredWallpapers, wallpaperGridContainer.width, KpoppingService.localThumbs, KpoppingService.photos) : ({ items: [], height: 0, cols: [] })
++    readonly property var kpMasonryLayout: KpoppingService.masonry ? kpBuildMasonry(filteredWallpapers, kpStableWidth, KpoppingService.localThumbs, KpoppingService.photos) : ({ items: [], height: 0, cols: [] })
 +    function kpBuildMasonry(list, width, _thumbs, _photos) {
 +        const gap = wallpaperMargin * 2, n = Math.max(1, gridColumns);
 +        const w = (width - (n - 1) * gap) / n;
@@ -453,7 +494,7 @@ index f914730..4f48848 100644
 +            setSelectedIndex(from + KpoppingService.ytQueueMoveBy(src, to - from));
 +    }
      readonly property int wallpaperMargin: 4
- 
++
 +    // positive.ambxst-kpopping: on a kpopping photo card: "Saved" if it's in your library, what Auto fit will
 +    // do on your screen (Fills / Whole), and on the selected card buttons that open your saved copy or its folder,
 +    // the post on kpopping.com in the browser, and the whole post here
@@ -573,11 +614,10 @@ index f914730..4f48848 100644
 +            }
 +        }
 +    }
-+
+ 
      // Array de elementos focusables para navegación cíclica
      property var focusableElements: [
-         {
-@@ -136,6 +456,19 @@ FocusScope {
+@@ -136,6 +467,19 @@
                  settingsBtn.forceActiveFocus();
              }
          },
@@ -597,7 +637,7 @@ index f914730..4f48848 100644
          {
              id: "filters",
              focusFunc: function () {
-@@ -149,7 +482,8 @@ FocusScope {
+@@ -149,7 +493,8 @@
      // Función para enfocar el campo de búsqueda
      function focusSearch() {
          if (showSettings) {
@@ -607,7 +647,7 @@ index f914730..4f48848 100644
              return;
          }
          currentFocusIndex = -1;
-@@ -214,7 +548,14 @@ FocusScope {
+@@ -214,7 +559,14 @@
              const rowStartIndex = currentRow * wallpapersTabRoot.gridColumns;
  
              // Posicionar para que la fila esté centrada verticalmente
@@ -623,16 +663,19 @@ index f914730..4f48848 100644
          }
      }
  
-@@ -236,11 +577,76 @@ FocusScope {
+@@ -236,9 +588,114 @@
          if (visible) {
              showSettings = false;
              GlobalStates.wallpapersTabShowSettings = false;
 +            kpMasonryView.kpNeedsCenter = true;
++            Qt.callLater(wallpapersTabRoot._kpSyncWidth);
++            if (KpoppingService.masonry)
++                Qt.callLater(kpMasonryView.kpSyncSlots);
              // Reposicionar al wallpaper actual cuando se hace visible
              centerTimer.restart();
          }
-     }
- 
++    }
++
 +    // positive.ambxst-kpopping: switch picker mode ("" = local, "kpopping", "youtube")
 +    readonly property var kpSources: ["", "kpopping", "youtube"]
 +    readonly property bool kpShortcutsOn: GlobalStates.dashboardOpen
@@ -697,10 +740,45 @@ index f914730..4f48848 100644
 +        onActivated: wallpapersTabRoot.kpSetSource("youtube", true)
 +    }
 +
++    // positive.ambxst-kpopping: YouTube wallpaper playback & resume shortcuts (work across all 3 modes, no media keys needed)
++    Shortcut {
++        sequence: "Ctrl+Space"
++        enabled: wallpapersTabRoot.kpShortcutsOn && (KpoppingService.ytPlaying || !!KpoppingService.ytResume)
++        onActivated: KpoppingService.ytToggleOrResume()
++    }
++    Shortcut {
++        sequence: "Ctrl+S"
++        enabled: wallpapersTabRoot.kpShortcutsOn && (KpoppingService.ytPlaying || KpoppingService.ytLoading)
++        onActivated: KpoppingService.ytStop()
++    }
++    Shortcut {
++        sequence: "Ctrl+,"
++        enabled: wallpapersTabRoot.kpShortcutsOn && KpoppingService.ytPlaying
++        onActivated: KpoppingService.ytSeek(-5)
++    }
++    Shortcut {
++        sequence: "Ctrl+."
++        enabled: wallpapersTabRoot.kpShortcutsOn && KpoppingService.ytPlaying
++        onActivated: KpoppingService.ytSeek(5)
++    }
++    Shortcut {
++        sequence: "Ctrl+Shift+,"
++        enabled: wallpapersTabRoot.kpShortcutsOn && KpoppingService.ytPlaying
++        onActivated: KpoppingService.ytPrevious()
++    }
++    Shortcut {
++        sequence: "Ctrl+Shift+."
++        enabled: wallpapersTabRoot.kpShortcutsOn && KpoppingService.ytPlaying
++        onActivated: KpoppingService.ytNext()
++    }
++    Shortcut {
++        sequence: "Ctrl+U"
++        enabled: wallpapersTabRoot.kpShortcutsOn && (KpoppingService.ytPlaying || KpoppingService.ytLoading || !!KpoppingService.ytResume)
++        onActivated: KpoppingService.ytToggleMute()
+     }
+ 
      // Timer para asegurar que el centrado ocurre suavemente después de la animación de apertura
-     Timer {
-         id: centerTimer
-@@ -248,12 +654,16 @@ FocusScope {
+@@ -248,12 +705,16 @@
          repeat: false
          onTriggered: {
              centerCurrentWallpaper();
@@ -717,7 +795,7 @@ index f914730..4f48848 100644
          if (!GlobalStates.wallpaperManager)
              return [];
  
-@@ -320,6 +730,8 @@ FocusScope {
+@@ -320,6 +781,8 @@
                  // Manejo de eventos de búsqueda y teclado.
                  onSearchTextChanged: text => {
                      searchText = text;
@@ -726,7 +804,7 @@ index f914730..4f48848 100644
                      if (text.length > 0 && filteredWallpapers.length > 0) {
                          setSelectedIndex(0);
                      } else {
-@@ -331,6 +743,27 @@ FocusScope {
+@@ -331,6 +794,27 @@
                      Visibilities.setActiveModule("");
                  }
  
@@ -754,7 +832,7 @@ index f914730..4f48848 100644
                  onTabPressed: {
                      focusNextElement();
                  }
-@@ -340,6 +773,14 @@ FocusScope {
+@@ -340,6 +824,14 @@
                  }
  
                  onDownPressed: {
@@ -769,7 +847,7 @@ index f914730..4f48848 100644
                      if (filteredWallpapers.length > 0) {
                          if (selectedIndex < filteredWallpapers.length - 1) {
                              let newIndex = selectedIndex + wallpapersTabRoot.gridColumns;
-@@ -353,6 +794,14 @@ FocusScope {
+@@ -353,6 +845,14 @@
                      }
                  }
                  onUpPressed: {
@@ -784,7 +862,7 @@ index f914730..4f48848 100644
                      if (filteredWallpapers.length > 0) {
                          if (selectedIndex === -1) {
                              setSelectedIndex(0);
-@@ -362,27 +811,41 @@ FocusScope {
+@@ -362,27 +862,41 @@
                      }
                  }
                  onLeftPressed: {
@@ -827,51 +905,34 @@ index f914730..4f48848 100644
                              if (isPerScreen && currentScreenName !== "") {
                                  GlobalStates.wallpaperManager.setWallpaper(selectedWallpaper, currentScreenName);
                              } else {
-@@ -1049,33 +1512,111 @@ FocusScope {
+@@ -1049,33 +1563,111 @@
                  }
              }
  
 -            // Scheme Selector a la derecha
--            Item {
--                visible: false
--                Layout.preferredWidth: 0
--                Layout.preferredHeight: 0
 +            // positive.ambxst-kpopping: [0] kpopping.com photos, [1] YouTube videos, instead of the local library
 +            Repeater {
 +                id: kpToggles
 +                model: 2
- 
--                SchemeSelector {
--                    id: schemeSelector
--                    anchors.top: parent.top
--                    anchors.left: parent.left
--                    anchors.right: parent.right
--                    // No height set, allows expansion based on implicitHeight
++
 +                delegate: Item {
 +                    id: kt
 +                    Layout.preferredWidth: 48
 +                    Layout.preferredHeight: 48
- 
--                    onSchemeSelectorClosed: {
--                        wallpapersTabRoot.focusSearch();
--                    }
++
 +                    property bool keyboardNavigationActive: false
 +                    readonly property string kpSource: index === 0 ? "kpopping" : "youtube"
 +                    readonly property bool checked: KpoppingService.active && KpoppingService.source === kpSource
 +                    readonly property bool highlighted: (keyboardNavigationActive && ktBtn.activeFocus) || ktMa.containsMouse
- 
--                    onEscapePressedOnScheme: {
--                        wallpapersTabRoot.focusSearch();
++
 +                    function focusIn() {
 +                        keyboardNavigationActive = true;
 +                        ktBtn.forceActiveFocus();
 +                    }
 +                    function toggle() {
 +                        wallpapersTabRoot.kpSetSource(checked ? "" : kpSource, false);
-                     }
- 
--                    onTabPressed: {
--                        wallpapersTabRoot.focusNextElement();
++                    }
++
 +                    StyledRect {
 +                        variant: kt.checked ? "primary" : (kt.highlighted ? "focus" : "pane")
 +                        anchors.fill: parent
@@ -933,20 +994,38 @@ index f914730..4f48848 100644
 +                                }
 +                            }
 +                        }
-                     }
++                    }
 +                }
 +            }
++
++            // Scheme Selector a la derecha (kept lazy/inactive while hidden so opening doesn't build it)
+             Item {
+                 visible: false
+                 Layout.preferredWidth: 0
+                 Layout.preferredHeight: 0
  
+-                SchemeSelector {
++                Loader {
+                     id: schemeSelector
+-                    anchors.top: parent.top
+-                    anchors.left: parent.left
+-                    anchors.right: parent.right
+-                    // No height set, allows expansion based on implicitHeight
+-
+-                    onSchemeSelectorClosed: {
+-                        wallpapersTabRoot.focusSearch();
+-                    }
+-
+-                    onEscapePressedOnScheme: {
+-                        wallpapersTabRoot.focusSearch();
+-                    }
+-
+-                    onTabPressed: {
+-                        wallpapersTabRoot.focusNextElement();
+-                    }
+-
 -                    onShiftTabPressed: {
 -                        wallpapersTabRoot.focusPreviousElement();
-+            // Scheme Selector a la derecha (kept lazy/inactive while hidden so opening doesn't build it)
-+            Item {
-+                visible: false
-+                Layout.preferredWidth: 0
-+                Layout.preferredHeight: 0
-+
-+                Loader {
-+                    id: schemeSelector
 +                    active: false
 +                    sourceComponent: SchemeSelector {
 +                        anchors.top: parent.top
@@ -959,7 +1038,7 @@ index f914730..4f48848 100644
                      }
                  }
              }
-@@ -1090,10 +1631,25 @@ FocusScope {
+@@ -1090,10 +1682,25 @@
                  id: wallpapersFilterBar
                  anchors.horizontalCenter: parent.horizontalCenter
                  width: Math.min(implicitWidth, parent.width)
@@ -987,7 +1066,174 @@ index f914730..4f48848 100644
                  }
  
                  onEscapePressedOnFilters: {
-@@ -1124,15 +1680,415 @@ FocusScope {
+@@ -1106,6 +1713,166 @@
+ 
+                 onShiftTabPressed: {
+                     wallpapersTabRoot.focusPreviousElement();
++                }
++            }
++        }
++
++        // positive.ambxst-kpopping: compact YouTube playback / resume bar (visible in all 3 modes when active or resumable)
++        StyledRect {
++            id: kpYtBar
++            Layout.fillWidth: true
++            Layout.preferredHeight: 38
++            radius: Styling.radius(4)
++            variant: "pane"
++            visible: KpoppingService.ytPlaying || KpoppingService.ytLoading || !!KpoppingService.ytResume
++
++            readonly property string _resTitle: KpoppingService.ytResume && KpoppingService.ytResume.item && KpoppingService.ytResume.item.title
++                ? KpoppingService.ytResume.item.title : ""
++            readonly property bool _live: KpoppingService.ytPlaying || KpoppingService.ytLoading
++
++            RowLayout {
++                anchors.fill: parent
++                anchors.leftMargin: 10
++                anchors.rightMargin: 6
++                spacing: 6
++
++                Text {
++                    text: kpYtBar._live
++                        ? (KpoppingService.ytLoading ? Icons.circleNotch : KpoppingService.ytPaused ? Icons.pause : Icons.play)
++                        : Icons.play
++                    font.family: Icons.font
++                    font.pixelSize: 15
++                    color: kpYtBar._live ? Colors.primary : Colors.overSurfaceVariant
++                }
++
++                Text {
++                    Layout.fillWidth: true
++                    elide: Text.ElideRight
++                    color: Colors.overSurface
++                    font.family: Config.theme.font
++                    font.pixelSize: Config.theme.fontSize
++                    text: kpYtBar._live
++                        ? (KpoppingService.ytLoading ? "Loading… " : KpoppingService.ytPaused ? "Paused · " : "Playing · ") + KpoppingService.ytTitle
++                        : "Stopped · " + kpYtBar._resTitle
++                }
++
++                Row {
++                    spacing: 2
++                    visible: kpYtBar._live
++
++                    ToggleButton {
++                        visible: KpoppingService.ytCount > 1 || KpoppingService.ytQueue.length > 0
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: Icons.previous
++                        tooltipText: "Previous video (Ctrl+Shift+,)"
++                        onToggle: function () { KpoppingService.ytPrevious(); }
++                    }
++                    ToggleButton {
++                        visible: KpoppingService.ytPlaying
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: Icons.rewind
++                        tooltipText: "Back 5 s (Ctrl+,)"
++                        onToggle: function () { KpoppingService.ytSeek(-5); }
++                    }
++                    ToggleButton {
++                        visible: KpoppingService.ytPlaying
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: KpoppingService.ytPaused ? Icons.play : Icons.pause
++                        tooltipText: (KpoppingService.ytPaused ? "Play" : "Pause") + " (Ctrl+Space)"
++                        onToggle: function () { KpoppingService.ytTogglePause(); }
++                    }
++                    ToggleButton {
++                        visible: KpoppingService.ytPlaying
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: Icons.forward
++                        tooltipText: "Forward 5 s (Ctrl+.)"
++                        onToggle: function () { KpoppingService.ytSeek(5); }
++                    }
++                    ToggleButton {
++                        visible: KpoppingService.ytCount > 1 || KpoppingService.ytQueue.length > 0
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: Icons.next
++                        tooltipText: "Next video (Ctrl+Shift+.)"
++                        onToggle: function () { KpoppingService.ytNext(); }
++                    }
++                    ToggleButton {
++                        visible: KpoppingService.ytPlaying
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: KpoppingService.ytMuted ? Icons.speakerSlash : Icons.speakerHigh
++                        tooltipText: (KpoppingService.ytMuted ? "Unmute" : "Mute") + " (Ctrl+U)"
++                        onToggle: function () { KpoppingService.ytToggleMute(); }
++                    }
++                    ToggleButton {
++                        implicitWidth: 28
++                        implicitHeight: 28
++                        iconSize: 15
++                        enableShadow: false
++                        radius: Styling.radius(2)
++                        buttonIcon: Icons.stop
++                        tooltipText: "Stop YouTube wallpaper (Ctrl+S)"
++                        onToggle: function () { KpoppingService.ytStop(); }
++                    }
++                }
++
++                StyledRect {
++                    visible: !kpYtBar._live && !!KpoppingService.ytResume
++                    variant: kpResumeBarMa.containsMouse ? "primaryfocus" : "primary"
++                    Layout.preferredWidth: kpResumeBarRow.implicitWidth + 16
++                    Layout.preferredHeight: 28
++                    radius: Styling.radius(2)
++
++                    Row {
++                        id: kpResumeBarRow
++                        anchors.centerIn: parent
++                        spacing: 5
++                        Text {
++                            anchors.verticalCenter: parent.verticalCenter
++                            text: Icons.play
++                            font.family: Icons.font
++                            font.pixelSize: 13
++                            color: Styling.srItem("primary")
++                        }
++                        Text {
++                            anchors.verticalCenter: parent.verticalCenter
++                            text: "Resume (Ctrl+Space)"
++                            font.family: Config.theme.font
++                            font.pixelSize: Config.theme.fontSize - 1
++                            font.weight: Font.Bold
++                            color: Styling.srItem("primary")
++                        }
++                    }
++
++                    MouseArea {
++                        id: kpResumeBarMa
++                        anchors.fill: parent
++                        hoverEnabled: true
++                        cursorShape: Qt.PointingHandCursor
++                        onClicked: KpoppingService.ytResumePlay()
++                    }
+                 }
+             }
+         }
+@@ -1124,15 +1891,434 @@
              readonly property real gridWidth: width + (wallpapersTabRoot.wallpaperMargin * 2)
              readonly property real cellSize: gridWidth / wallpapersTabRoot.gridColumns
  
@@ -1051,6 +1297,13 @@ index f914730..4f48848 100644
 +
 +            // positive.ambxst-kpopping: select the first item when async search results arrive so Enter works immediately
 +            Connections {
++                target: wallpaperGridContainer
++                function onWidthChanged() {
++                    if (wallpapersTabRoot.visible && GlobalStates.dashboardOpen && wallpaperGridContainer.width > 0)
++                        Qt.callLater(wallpapersTabRoot._kpSyncWidth);
++                }
++            }
++            Connections {
 +                target: KpoppingService
 +                function onPhotosChanged() {
 +                    if (KpoppingService.active && !KpoppingService.appending && KpoppingService.photos.length > 0 && wallpapersTabRoot.selectedIndex < 0)
@@ -1064,8 +1317,8 @@ index f914730..4f48848 100644
 +                Item {
 +                    id: kpCard
 +                    readonly property int idx: parent ? parent.cardIdx : -1
-+                    readonly property string src: wallpapersTabRoot.filteredWallpapers[idx] || ""
-+                    readonly property bool selected: selectedIndex === idx
++                    readonly property string src: idx >= 0 ? (wallpapersTabRoot.filteredWallpapers[idx] || "") : ""
++                    readonly property bool selected: idx >= 0 && selectedIndex === idx
 +
 +                    ClippingRectangle {
 +                        anchors.fill: parent
@@ -1088,8 +1341,8 @@ index f914730..4f48848 100644
 +                            id: kpCardLoadSpin
 +                            anchors.fill: parent
 +                            color: Colors.surface
-+                            readonly property bool kpPending: KpoppingService.active && !KpoppingService.thumbs[kpCard.src]
-+                            visible: kpPending || kpCardImg.status === Image.Loading
++                            readonly property bool kpPending: kpCard.idx >= 0 && KpoppingService.active && !KpoppingService.thumbs[kpCard.src]
++                            visible: kpCard.idx >= 0 && (kpPending || kpCardImg.status === Image.Loading)
 +
 +                            Text {
 +                                anchors.centerIn: parent
@@ -1155,7 +1408,7 @@ index f914730..4f48848 100644
 +                        anchors.fill: parent
 +                        radius: Styling.radius(4)
 +                        color: Qt.rgba(0, 0, 0, 0.5)
-+                        visible: KpoppingService.downloading !== "" && KpoppingService.downloading === kpCard.src
++                        visible: kpCard.idx >= 0 && KpoppingService.downloading !== "" && KpoppingService.downloading === kpCard.src
 +
 +                        Text {
 +                            anchors.centerIn: parent
@@ -1175,6 +1428,7 @@ index f914730..4f48848 100644
 +
 +                    MouseArea {
 +                        anchors.fill: parent
++                        enabled: kpCard.idx >= 0
 +                        hoverEnabled: !kpCollage.moving && !kpMasonryView.moving
 +                        cursorShape: Qt.PointingHandCursor
 +                        onEntered: setSelectedIndex(kpCard.idx)
@@ -1256,55 +1510,62 @@ index f914730..4f48848 100644
 +                readonly property real kpBandY: Math.floor(contentY / 200) * 200
 +                property var kpSlots: []
 +                property bool kpNeedsCenter: true
++                property bool _kpSyncing: false
 +
 +                function kpSyncSlots() {
++                    if (_kpSyncing)
++                        return;
 +                    if (!KpoppingService.masonry) {
 +                        if (kpSlots.length)
 +                            kpSlots = [];
 +                        return;
 +                    }
-+                    const L = wallpapersTabRoot.kpMasonryLayout;
-+                    if (!L || !L.items || !L.items.length || height <= 0) {
-+                        if (kpSlots.length)
-+                            kpSlots = [];
++                    if (!wallpapersTabRoot.visible || !GlobalStates.dashboardOpen)
 +                        return;
-+                    }
-+                    if (kpNeedsCenter) {
-+                        kpNeedsCenter = false;
-+                        wallpapersTabRoot.centerCurrentWallpaper();
-+                    }
-+                    const band = Math.floor(contentY / 200) * 200;
-+                    const over = Math.max(height * 0.6, 260);
-+                    const vis = wallpapersTabRoot.kpMasonryVisible(L, band - over, band + 200 + height + over);
-+                    const visSet = {};
-+                    for (let i = 0; i < vis.length; i++)
-+                        visSet[vis[i]] = true;
-+
-+                    const needed = Math.max(72, vis.length + 16);
-+                    const prev = kpSlots;
-+                    const next = new Array(Math.max(prev.length, needed));
-+                    for (let s = 0; s < next.length; s++)
-+                        next[s] = -1;
-+
-+                    const kept = {};
-+                    const free = [];
-+                    for (let s = 0; s < next.length; s++) {
-+                        const cur = s < prev.length ? prev[s] : -1;
-+                        if (cur >= 0 && visSet[cur] && !kept[cur]) {
-+                            next[s] = cur;
-+                            kept[cur] = true;
-+                        } else {
-+                            free.push(s);
++                    const L = wallpapersTabRoot.kpMasonryLayout;
++                    if (!L || !L.items || !L.items.length || height <= 0)
++                        return;
++                    _kpSyncing = true;
++                    try {
++                        if (kpNeedsCenter) {
++                            kpNeedsCenter = false;
++                            wallpapersTabRoot.centerCurrentWallpaper();
 +                        }
-+                    }
++                        const band = Math.floor(contentY / 200) * 200;
++                        const over = Math.max(height * 0.6, 260);
++                        const vis = wallpapersTabRoot.kpMasonryVisible(L, band - over, band + 200 + height + over);
++                        const visSet = {};
++                        for (let i = 0; i < vis.length; i++)
++                            visSet[vis[i]] = true;
 +
-+                    let fp = 0;
-+                    for (let i = 0; i < vis.length; i++) {
-+                        const idx = vis[i];
-+                        if (!kept[idx] && fp < free.length)
-+                            next[free[fp++]] = idx;
++                        const needed = Math.max(96, vis.length + 16);
++                        const prev = kpSlots;
++                        const next = new Array(Math.max(prev.length, needed));
++                        for (let s = 0; s < next.length; s++)
++                            next[s] = -1;
++
++                        const kept = {};
++                        const free = [];
++                        for (let s = 0; s < next.length; s++) {
++                            const cur = s < prev.length ? prev[s] : -1;
++                            if (cur >= 0 && visSet[cur] && !kept[cur]) {
++                                next[s] = cur;
++                                kept[cur] = true;
++                            } else {
++                                free.push(s);
++                            }
++                        }
++
++                        let fp = 0;
++                        for (let i = 0; i < vis.length; i++) {
++                            const idx = vis[i];
++                            if (!kept[idx] && fp < free.length)
++                                next[free[fp++]] = idx;
++                        }
++                        kpSlots = next;
++                    } finally {
++                        _kpSyncing = false;
 +                    }
-+                    kpSlots = next;
 +                }
 +
 +                Component.onCompleted: kpSyncSlots()
@@ -1340,8 +1601,12 @@ index f914730..4f48848 100644
 +                        y: box ? box.y : 0
 +                        width: box ? box.w : 0
 +                        height: box ? box.h : 0
-+                        active: KpoppingService.masonry && cardIdx >= 0 && !!box
-+                        visible: active
++                        property bool _used: cardIdx >= 0
++                        onCardIdxChanged: if (cardIdx >= 0 && !_used) _used = true
++                        readonly property bool _inView: !!box && (box.y + box.h >= kpMasonryView.contentY && box.y <= kpMasonryView.contentY + kpMasonryView.height)
++                        asynchronous: !_inView
++                        active: KpoppingService.masonry && _used
++                        visible: KpoppingService.masonry && cardIdx >= 0 && !!box
 +                        sourceComponent: kpCardComp
 +                    }
 +                }
@@ -1405,10 +1670,11 @@ index f914730..4f48848 100644
                  currentIndex: selectedIndex
  
                  // Propiedad para detectar si está en movimiento (drag o flick)
-@@ -1151,6 +2107,28 @@ FocusScope {
+@@ -1150,6 +2333,28 @@
+                 // Configuración de scroll optimizada
                  flickDeceleration: 5000
                  maximumFlickVelocity: 8000
- 
++
 +                // positive.ambxst-kpopping: the next page loads near the end; a new page (or an updated Up next) keeps the scroll position
 +                property real kpSavedY: 0
 +                onContentYChanged: {
@@ -1430,11 +1696,10 @@ index f914730..4f48848 100644
 +                        });
 +                    }
 +                }
-+
+ 
                  // Sincronizar selectedIndex cuando el GridView cambia su currentIndex
                  onCurrentIndexChanged: {
-                     if (currentIndex !== selectedIndex && currentIndex >= 0) {
-@@ -1197,7 +2175,9 @@ FocusScope {
+@@ -1197,7 +2402,9 @@
                          Rectangle {
                              anchors.fill: parent
                              anchors.topMargin: -20
@@ -1445,7 +1710,7 @@ index f914730..4f48848 100644
                              anchors.leftMargin: -20
                              anchors.rightMargin: -20
                              color: "transparent"
-@@ -1221,7 +2201,7 @@ FocusScope {
+@@ -1221,7 +2428,7 @@
                                  property bool isCurrentWallpaper: (wallpaperGrid.currentIndex >= 0 && wallpaperGrid.currentIndex < filteredWallpapers.length) ? (filteredWallpapers[wallpaperGrid.currentIndex] === wallpapersTabRoot.activeWallpaperPath) : false
                                  property bool showHoveredItem: currentItem && currentItem.isHovered && !visible
  
@@ -1454,7 +1719,7 @@ index f914730..4f48848 100644
  
                                  Rectangle {
                                      anchors.verticalCenter: parent.verticalCenter
-@@ -1239,6 +2219,9 @@ FocusScope {
+@@ -1239,6 +2446,9 @@
                                          text: {
                                              if (parent.parent.isCurrentWallpaper) {
                                                  return I18n.t("wallpapers.current");
@@ -1464,7 +1729,7 @@ index f914730..4f48848 100644
                                              } else if (wallpaperGrid.currentIndex >= 0 && wallpaperGrid.currentIndex < filteredWallpapers.length) {
                                                  return filteredWallpapers[wallpaperGrid.currentIndex].split('/').pop();
                                              }
-@@ -1320,6 +2303,7 @@ FocusScope {
+@@ -1320,6 +2530,7 @@
                      width: wallpaperGrid.cellWidth
                      height: wallpaperGrid.cellHeight
                      color: "transparent"
@@ -1472,7 +1737,7 @@ index f914730..4f48848 100644
  
                      property bool isCurrentWallpaper: modelData === wallpapersTabRoot.activeWallpaperPath
  
-@@ -1342,6 +2326,9 @@ FocusScope {
+@@ -1342,6 +2553,9 @@
                      Item {
                          anchors.fill: parent
                          anchors.margins: wallpapersTabRoot.wallpaperMargin
@@ -1482,7 +1747,7 @@ index f914730..4f48848 100644
  
                          ClippingRectangle {
                              anchors.fill: parent
-@@ -1354,14 +2341,19 @@ FocusScope {
+@@ -1354,14 +2568,19 @@
                                      anchors.fill: parent
                                      sourceComponent: staticImageComponent
                                      property string sourceFile: modelData
@@ -1504,16 +1769,16 @@ index f914730..4f48848 100644
  
                                      Text {
                                          anchors.centerIn: parent
-@@ -1376,11 +2368,35 @@ FocusScope {
+@@ -1376,8 +2595,32 @@
                                              to: 360
                                              duration: 1000
                                              loops: Animation.Infinite
 -                                            running: parent.visible && thumbLoader.status === Loader.Loading
 +                                            running: gridLoadSpin.visible && (thumbLoader.status === Loader.Loading || gridLoadSpin.kpPending) && wallpapersTabRoot.visible && GlobalStates.dashboardOpen
                                          }
-                                     }
-                                 }
-                             }
++                                    }
++                                }
++                            }
 +
 +                            // positive.ambxst-kpopping: spinner while this photo downloads
 +                            Rectangle {
@@ -1535,13 +1800,10 @@ index f914730..4f48848 100644
 +                                        duration: 1000
 +                                        loops: Animation.Infinite
 +                                        running: gridDlSpin.visible && wallpapersTabRoot.visible && GlobalStates.dashboardOpen
-+                                    }
-+                                }
-+                            }
-                         }
-                     }
- 
-@@ -1399,22 +2415,164 @@ FocusScope {
+                                     }
+                                 }
+                             }
+@@ -1399,22 +2642,164 @@
                          onExited: {
                              parent.isHovered = false;
                          }
@@ -1570,12 +1832,13 @@ index f914730..4f48848 100644
 -                                } else {
 -                                    GlobalStates.wallpaperManager.setWallpaper(modelData);
 -                                }
+-                            }
 +                            if (wallpapersTabRoot.kpDragFrom < 0) {
 +                                if (Math.hypot(mouse.x - kpPress.x, mouse.y - kpPress.y) < 12)
 +                                    return;
 +                                wallpapersTabRoot.kpDragStart(index, modelData);
 +                                parent.scale = 1.0;
-                             }
++                            }
 +                            wallpapersTabRoot.kpDragMove(mapToItem(wallpaperGridContainer, mouse.x, mouse.y));
 +                        }
 +                        onReleased: {
@@ -1717,7 +1980,7 @@ index f914730..4f48848 100644
                          }
                      }
  
-@@ -1455,10 +2613,16 @@ FocusScope {
+@@ -1455,10 +2840,16 @@
          Image {
              mipmap: true
              source: {
@@ -1734,7 +1997,7 @@ index f914730..4f48848 100644
                  var thumbnailPath = GlobalStates.wallpaperManager.getThumbnailPath(parent.sourceFile);
                  var version = GlobalStates.wallpaperManager.thumbnailsVersion;
                  return "file://" + thumbnailPath + "?v=" + version;
-@@ -1482,19 +2646,26 @@ FocusScope {
+@@ -1482,19 +2873,26 @@
          }
      }
  
@@ -1743,15 +2006,15 @@ index f914730..4f48848 100644
 +    Loader {
 +        id: wallpaperSettingsLoader
          anchors.fill: parent
--        visible: wallpapersTabRoot.showSettings
-         z: 2000
++        z: 2000
++        active: wallpapersTabRoot.showSettings
+         visible: wallpapersTabRoot.showSettings
+-        z: 2000
 -        onBackClicked: {
 -            wallpapersTabRoot.showSettings = false;
 -            wallpapersTabRoot.forceActiveFocus();
 -            wallpapersTabRoot.focusSearch();
 -            Qt.callLater(function() {
-+        active: wallpapersTabRoot.showSettings
-+        visible: wallpapersTabRoot.showSettings
 +        onLoaded: {
 +            if (wallpapersTabRoot.showSettings && item)
 +                item.forceActiveFocus();
@@ -2066,3 +2329,20 @@ index c75a7ad..e7dbd31 100644
              }
  
              Separator {
+diff --git a/modules/shell/UnifiedShellPanel.qml b/modules/shell/UnifiedShellPanel.qml
+--- a/modules/shell/UnifiedShellPanel.qml
++++ b/modules/shell/UnifiedShellPanel.qml
+@@ -198,6 +198,13 @@
+             z: 1
+         }
+ 
++        NotchOverlapBlur {
++            panel: unifiedPanel
++            barItem: barContent
++            dockItem: dockContent
++            notchItem: notchContent
++        }
++
+         BarContent {
+             id: barContent
+             anchors.fill: parent

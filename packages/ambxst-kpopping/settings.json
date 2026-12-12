@@ -3,6 +3,34 @@
   "version": 1,
   "fields": [
     {
+      "key": "panelSize",
+      "label": "Wallpaper panel size",
+      "description": "Size of the Wallpapers selector notch panel across Local, kpopping, and YouTube modes. Large and XL scale to your screen while leaving other Dashboard tabs unchanged.",
+      "type": "enum",
+      "default": "large",
+      "options": [
+        {
+          "label": "Normal (Ambxst default)",
+          "value": "normal"
+        },
+        {
+          "label": "Large (recommended)",
+          "value": "large"
+        },
+        {
+          "label": "Extra large",
+          "value": "xl"
+        }
+      ]
+    },
+    {
+      "key": "blurOverlappedWidgets",
+      "label": "Blur overlapped shell widgets",
+      "description": "Blur bar and dock widgets whenever an expanded notch panel overlaps them (such as the Large or Extra large Wallpapers panel).",
+      "type": "boolean",
+      "default": true
+    },
+    {
       "key": "gridLayout",
       "label": "Picture layout",
       "description": "How your wallpapers and kpopping photos are laid out. Classic: Ambxst's square cards. Rows: equal-height rows, every picture in its own shape. Masonry: Pinterest-style columns, every picture in its own shape.",
