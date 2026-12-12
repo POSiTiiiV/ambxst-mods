@@ -1204,6 +1204,19 @@ Singleton {
         _ytAutoPaused = false;   // your choice now; the covered-screen rule won't undo it
         _ytCommand(["cycle", "pause"]);
     }
+    function ytToggleOrResume() {
+        if (ytPlaying) {
+            ytTogglePause();
+            return "toggled";
+        }
+        if (ytLoading)
+            return "loading";
+        if (ytResume) {
+            ytResumePlay();
+            return "resuming";
+        }
+        return "nothing to play";
+    }
     onYtMutedChanged: if (ytPlaying) _ytCommand(["set_property", "mute", ytMuted])
     onYtVolumeChanged: if (ytPlaying) _ytCommand(["set_property", "volume", Math.round(Math.max(0, Math.min(1, ytVolume)) * 100)])
     function _ytCommand(command) {
@@ -1589,19 +1602,76 @@ Singleton {
         return name;
     }
 
+    property string panelSize: "large"     // normal | large | xl (Wallpapers selector notch size)
+    property bool blurOverlappedWidgets: true
+
+    function _panelMonitor(screenName) {
+        const mons = AxctlService.monitors.values || [];
+        return (screenName ? mons.find(m => m.name === screenName) : null) || AxctlService.focusedMonitor || mons[0] || null;
+    }
+    function _panelDim(screenName, isWidth) {
+        if (panelSize === "normal")
+            return 0;
+        const m = _panelMonitor(screenName);
+        const scale = m && m.scale > 0 ? m.scale : 1;
+        const sw = m ? (m.logicalWidth > 0 ? m.logicalWidth : (m.width > 0 ? Math.round(m.width / scale) : 1920)) : 1920;
+        const sh = m ? (m.logicalHeight > 0 ? m.logicalHeight : (m.height > 0 ? Math.round(m.height / scale) : 1080)) : 1080;
+        const xl = panelSize === "xl";
+        if (isWidth) {
+            const w = Math.round(sw * (xl ? 0.86 : 0.72));
+            return Math.max(960, Math.min(sw - 64, Math.min(xl ? 1720 : 1440, w)));
+        }
+        const h = Math.round(sh * (xl ? 0.74 : 0.60));
+        return Math.max(380, Math.min(sh - 110, Math.min(xl ? 860 : 720, h)));
+    }
+    function panelWidth(screenName) { return _panelDim(screenName, true); }
+    function panelHeight(screenName) { return _panelDim(screenName, false); }
+
     IpcHandler {
         target: "kpopping"
         // qs ipc --pid <shell pid> call kpopping fit next|prev|reset
         function fit(step: string): string {
             return root.cycleFit(step);
         }
+        // Global YouTube wallpaper controls (usable from keybinds without hardware media keys)
+        function toggle(): string {
+            return root.ytToggleOrResume();
+        }
+        function resume(): string {
+            if (root.ytPlaying || root.ytLoading)
+                return root.ytPlaying ? "already playing" : "loading";
+            if (!root.ytResume)
+                return "nothing to resume";
+            root.ytResumePlay();
+            return "resuming";
+        }
+        function stop(): string {
+            root.ytStop();
+            return "stopping";
+        }
+        function next(): string {
+            root.ytNext();
+            return "next";
+        }
+        function prev(): string {
+            root.ytPrevious();
+            return "previous";
+        }
+        function seek(seconds: int): string {
+            root.ytSeek(seconds);
+            return "seek " + seconds;
+        }
+        function mute(): string {
+            root.ytToggleMute();
+            return root.ytMuted ? "muted" : "unmuted";
+        }
     }
 
     function _setting(key, value) {
-        if (key === "fitMode" || key === "fitBackground" || key === "ytQuality" || key === "ytCache" || key === "gridLayout" || key === "cardSize" || key === "ytLayout" || key === "ytCardSize")
+        if (key === "fitMode" || key === "fitBackground" || key === "ytQuality" || key === "ytCache" || key === "gridLayout" || key === "cardSize" || key === "ytLayout" || key === "ytCardSize" || key === "panelSize")
             root[key] = String(value);
-        else if (key === "ytPause")
-            root.ytPause = value === true || value === "true";
+        else if (key === "ytPause" || key === "blurOverlappedWidgets")
+            root[key] = value === true || value === "true";
     }
 
     Component.onCompleted: {
